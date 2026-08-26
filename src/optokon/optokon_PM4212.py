@@ -34,8 +34,16 @@ class OptokonPM4212:
     STANDARD_BAUDRATE = 19200
     STANDARD_TIMEOUT = 1.0
     WRITE_TIMEOUT = 1.0
-    COMMAND_DELAY = 0.05  # Delay between command and read
     NUM_CHANNELS = 4
+
+    # Response framing. The PM-4212 terminates a reply with CR (some firmware
+    # revisions add LF). A reply is considered complete either when a
+    # terminator arrives or when the line has been quiet for QUIET_TIME after
+    # at least one byte was received.
+    TERMINATORS = (b"\r", b"\n")
+    RESPONSE_TIMEOUT = 0.3  # Max time to wait for a complete reply (seconds)
+    RESPONSE_QUIET_TIME = 0.02  # Idle gap that marks the end of a reply
+    POLL_SLEEP = 0.002  # Granularity of the receive loop
 
     def __init__(
         self,
@@ -135,30 +143,75 @@ class OptokonPM4212:
 
     def _read_response(self) -> Optional[str]:
         """
-        Read response from the device.
+        Read one complete response frame from the device.
 
-        Args:
-            timeout: Read timeout in seconds
+        Bytes are accumulated until a terminator arrives, until the line has
+        been idle for ``RESPONSE_QUIET_TIME`` after at least one byte was
+        received, or until ``RESPONSE_TIMEOUT`` elapses. Reading whole frames
+        (rather than grabbing whatever happens to have arrived after a fixed
+        delay) is what keeps successive readings aligned with the commands
+        that requested them.
 
         Returns:
-            str: Response string, or None if read failed
+            str: Response string, or None if nothing was received
         """
         if not self.is_connected():
             logger.error("Device not connected")
             return None
 
+        buffer = bytearray()
+        deadline = time.monotonic() + self.RESPONSE_TIMEOUT
+        last_rx: Optional[float] = None
+
         try:
-            time.sleep(self.COMMAND_DELAY)
-            if self.device.in_waiting > 0:
-                response = (
-                    self.device.read(self.device.in_waiting).decode("ascii").strip()
-                )
-                logger.debug(f"Received response: {response}")
-                return response
-            return None
+            while time.monotonic() < deadline:
+                pending = self.device.in_waiting
+                if pending:
+                    buffer += self.device.read(pending)
+                    last_rx = time.monotonic()
+                    if buffer[-1:] in self.TERMINATORS:
+                        break
+                elif (
+                    last_rx is not None
+                    and time.monotonic() - last_rx >= self.RESPONSE_QUIET_TIME
+                ):
+                    # Frame ended without a terminator we recognise.
+                    break
+                else:
+                    time.sleep(self.POLL_SLEEP)
+            else:
+                if buffer:
+                    logger.warning(
+                        f"Response timed out after {self.RESPONSE_TIMEOUT}s; "
+                        f"partial frame discarded: {bytes(buffer)!r}"
+                    )
+                return None
+
+            response = buffer.decode("ascii", errors="ignore").strip()
+            logger.debug(f"Received response: {response}")
+            return response or None
+
         except Exception as e:
             logger.error(f"Failed to read response: {e}")
             return None
+
+    def _discard_stale_input(self):
+        """
+        Drop any bytes left over from a previous exchange.
+
+        Left-over bytes would otherwise be parsed as the head of the next
+        reply, making every subsequent reading one exchange out of date.
+        """
+        if not self.is_connected():
+            return
+        try:
+            pending = self.device.in_waiting
+            if pending:
+                stale = self.device.read(pending)
+                logger.warning(f"Discarded {pending} stale byte(s): {stale!r}")
+            self.device.reset_input_buffer()
+        except Exception as e:
+            logger.warning(f"Failed to flush input buffer: {e}")
 
     def read_power(self) -> List[float]:
         """
@@ -176,7 +229,11 @@ class OptokonPM4212:
             >>> powers = meter.read_power()
             >>> print(f"Channel 1: {powers[0]:.2f} dBm")
         """
-        self.device.reset_input_buffer()
+        if not self.is_connected():
+            logger.error("Device not connected")
+            return []
+
+        self._discard_stale_input()
 
         # 'v' is Optokon standard command for "Value"
         if not self._send_command(b"v\r"):
@@ -245,7 +302,11 @@ class OptokonPM4212:
             >>> info = meter.get_device_info()
             >>> print(f"Device: {info}")
         """
-        self.device.reset_input_buffer()
+        if not self.is_connected():
+            logger.error("Device not connected")
+            return None
+
+        self._discard_stale_input()
 
         # 'n' returns Type and Serial Number (Optokon standard)
         if not self._send_command(b"n\r"):
