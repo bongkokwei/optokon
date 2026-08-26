@@ -41,7 +41,8 @@ class OptokonPM4212:
     # terminator arrives or when the line has been quiet for QUIET_TIME after
     # at least one byte was received.
     TERMINATORS = (b"\r", b"\n")
-    RESPONSE_TIMEOUT = 0.3  # Max time to wait for a complete reply (seconds)
+    RESPONSE_TIMEOUT = 0.3  # Max time to wait for a reply to complete (seconds)
+    NO_REPLY_TIMEOUT = 0.15  # Max time to wait for the reply to begin
     RESPONSE_QUIET_TIME = 0.02  # Idle gap that marks the end of a reply
     POLL_SLEEP = 0.002  # Granularity of the receive loop
 
@@ -141,51 +142,67 @@ class OptokonPM4212:
             logger.error(f"Failed to send command: {e}")
             return False
 
-    def _read_response(self) -> Optional[str]:
+    def _read_response(self, min_fields: int = 0) -> Optional[str]:
         """
         Read one complete response frame from the device.
 
         Bytes are accumulated until a terminator arrives, until the line has
-        been idle for ``RESPONSE_QUIET_TIME`` after at least one byte was
-        received, or until ``RESPONSE_TIMEOUT`` elapses. Reading whole frames
-        (rather than grabbing whatever happens to have arrived after a fixed
-        delay) is what keeps successive readings aligned with the commands
-        that requested them.
+        been idle for ``RESPONSE_QUIET_TIME``, or until ``RESPONSE_TIMEOUT``
+        elapses. Reading whole frames (rather than grabbing whatever happens
+        to have arrived after a fixed delay) is what keeps successive
+        readings aligned with the commands that requested them.
+
+        Args:
+            min_fields: Number of whitespace-separated fields the caller
+                expects. Until that many have arrived, a quiet line is
+                treated as a gap in transmission rather than the end of the
+                frame, so a reply split across chunks is not mistaken for a
+                complete (but short) one. A terminator always ends the frame.
 
         Returns:
-            str: Response string, or None if nothing was received
+            str: Response string, or None if no complete frame was received
         """
         if not self.is_connected():
             logger.error("Device not connected")
             return None
 
         buffer = bytearray()
-        deadline = time.monotonic() + self.RESPONSE_TIMEOUT
+        started = time.monotonic()
+        deadline = started + self.RESPONSE_TIMEOUT
         last_rx: Optional[float] = None
 
         try:
-            while time.monotonic() < deadline:
+            while True:
+                now = time.monotonic()
                 pending = self.device.in_waiting
+
                 if pending:
                     buffer += self.device.read(pending)
                     last_rx = time.monotonic()
                     if buffer[-1:] in self.TERMINATORS:
                         break
-                elif (
-                    last_rx is not None
-                    and time.monotonic() - last_rx >= self.RESPONSE_QUIET_TIME
+                elif last_rx is None:
+                    # Nothing at all yet. A meter that is going to answer
+                    # starts within a few milliseconds, so give up early
+                    # rather than stalling the poll loop for the full
+                    # response timeout on a silent cycle.
+                    if now - started >= self.NO_REPLY_TIMEOUT:
+                        return None
+                    time.sleep(self.POLL_SLEEP)
+                elif now - last_rx >= self.RESPONSE_QUIET_TIME and (
+                    len(buffer.split()) >= min_fields
                 ):
                     # Frame ended without a terminator we recognise.
                     break
-                else:
-                    time.sleep(self.POLL_SLEEP)
-            else:
-                if buffer:
+                elif now >= deadline:
                     logger.warning(
-                        f"Response timed out after {self.RESPONSE_TIMEOUT}s; "
+                        f"Response timed out after {self.RESPONSE_TIMEOUT}s "
+                        f"with fewer than {min_fields} field(s); "
                         f"partial frame discarded: {bytes(buffer)!r}"
                     )
-                return None
+                    return None
+                else:
+                    time.sleep(self.POLL_SLEEP)
 
             response = buffer.decode("ascii", errors="ignore").strip()
             logger.debug(f"Received response: {response}")
@@ -239,7 +256,7 @@ class OptokonPM4212:
         if not self._send_command(b"v\r"):
             return []
 
-        response = self._read_response()
+        response = self._read_response(min_fields=self.NUM_CHANNELS)
         if not response:
             logger.warning("No response to power read command")
             return []

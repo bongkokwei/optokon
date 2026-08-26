@@ -4,13 +4,17 @@ Optokon PM-4212 Live Monitor GUI
 A PyQt5-based graphical interface for real-time monitoring of optical power
 from an Optokon PM-4212 power meter with 4-channel display and live plotting.
 
-Serial I/O runs on a dedicated worker thread so that the Qt event loop is
-never blocked waiting on the instrument. Only the most recent reading is
-displayed, so the GUI stays in step with the meter even if the instrument
-occasionally replies more slowly than the polling interval.
+Acquisition and rendering are deliberately decoupled:
+
+- A worker thread talks to the instrument as fast as it will answer, so the
+  Qt event loop never blocks on serial I/O.
+- The chart scrolls on its own fixed-rate clock, holding the last known value
+  when a reply is late or dropped. The trace therefore advances smoothly
+  instead of freezing and then jumping when the next reading lands.
 """
 
 import sys
+import time
 import logging
 import numpy as np
 import pyqtgraph as pg
@@ -47,12 +51,21 @@ class PowerMeterWorker(QObject):
 
     All serial access happens in the thread this object is moved to; the GUI
     interacts with it only through queued signals and slots.
+
+    Polling is self-rescheduling rather than driven by a fixed-period timer:
+    each cycle asks for the next one after whatever time is left of the
+    requested interval, with a small floor. A meter that answers quickly is
+    polled at the requested rate; one that answers slowly is polled back to
+    back instead of accumulating a phase offset against a fixed clock.
     """
 
     connected = pyqtSignal(str)  # device info
     connection_failed = pyqtSignal(str)  # error message
     disconnected = pyqtSignal()
     reading = pyqtSignal(list)  # power values in dBm
+    read_failed = pyqtSignal()  # a poll produced no usable reading
+
+    MIN_POLL_INTERVAL_MS = 5  # Floor between consecutive polls
 
     def __init__(self, interval_ms: int, parent=None):
         super().__init__(parent)
@@ -82,9 +95,10 @@ class PowerMeterWorker(QObject):
         # The timer is created here so that it belongs to the worker thread
         # and therefore fires (and blocks) off the GUI thread.
         self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
         self._timer.setTimerType(Qt.PreciseTimer)
         self._timer.timeout.connect(self._poll)
-        self._timer.start(self.interval_ms)
+        self._timer.start(0)
 
     @pyqtSlot()
     def stop(self):
@@ -100,19 +114,29 @@ class PowerMeterWorker(QObject):
         self.disconnected.emit()
 
     def _poll(self):
-        """Perform one read/parse cycle and publish the result."""
+        """Perform one read/parse cycle, publish it, and schedule the next."""
         if self.meter is None:
             return
+
+        started = time.monotonic()
         try:
             readings = self.meter.read_power()
         except Exception as e:
             logger.error(f"Error reading power: {e}")
-            return
+            readings = []
 
         if readings and len(readings) >= OptokonPM4212.NUM_CHANNELS:
             self.reading.emit(list(readings))
         else:
             logger.warning(f"Invalid reading: {readings}")
+            self.read_failed.emit()
+
+        if self._timer is None:  # stop() ran while we were reading
+            return
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        self._timer.start(
+            max(self.MIN_POLL_INTERVAL_MS, int(self.interval_ms - elapsed_ms))
+        )
 
 
 class PowerMeterGUI(QWidget):
@@ -121,17 +145,22 @@ class PowerMeterGUI(QWidget):
 
     Features:
     - Real-time power display for 4 channels
-    - Live waveform plotting with scrolling history
+    - Live waveform plotting with a smooth, constant-rate time axis
     - Configurable serial port and update interval
     - Colour-coded display for each channel
+    - Acquisition rate / dropped-read indicator
     """
 
     # Display parameters
-    MAX_HISTORY_POINTS = 100
     DEFAULT_PORT = "COM10"
-    UPDATE_INTERVAL_MS = 100  # Instrument polling interval in milliseconds
-    REDRAW_INTERVAL_MS = 50  # Screen refresh interval in milliseconds
+    UPDATE_INTERVAL_MS = 100  # Requested instrument polling interval
+    REDRAW_INTERVAL_MS = 50  # Chart scroll interval (20 fps)
+    HISTORY_SECONDS = 10.0  # Width of the scrolling time window
+    LABEL_INTERVAL_MS = 200  # Numeric readout refresh (5 Hz, readable digits)
+    STATUS_INTERVAL_MS = 1000  # Acquisition-rate indicator refresh
     NOISE_FLOOR = -80.0  # dBm
+
+    MAX_HISTORY_POINTS = int(HISTORY_SECONDS * 1000 / REDRAW_INTERVAL_MS)
 
     # Channel colours (RGBA)
     CHANNEL_COLOURS = [
@@ -153,10 +182,22 @@ class PowerMeterGUI(QWidget):
         self.setMaximumHeight(200)
         self.setMaximumWidth(600)
 
-        # Data storage for the chart (scrolling history)
-        self.data_history = [np.zeros(self.MAX_HISTORY_POINTS) for _ in range(4)]
-        self.latest = None  # Most recent reading, consumed by the redraw timer
+        # Scrolling history, advanced at a constant rate by the redraw timer
+        self.data_history = [
+            np.full(self.MAX_HISTORY_POINTS, self.NOISE_FLOOR) for _ in range(4)
+        ]
+        # Time axis in seconds, ending at "now"
+        self.time_axis = (
+            np.arange(-self.MAX_HISTORY_POINTS + 1, 1)
+            * self.REDRAW_INTERVAL_MS
+            / 1000.0
+        )
+
+        self.current = [self.NOISE_FLOOR] * 4  # Last value received from the meter
+        self.have_data = False
         self.is_connected = False
+        self.n_readings = 0
+        self.n_dropped = 0
 
         self.initUI()
 
@@ -167,17 +208,30 @@ class PowerMeterGUI(QWidget):
         self.request_start.connect(self.worker.start)
         self.request_stop.connect(self.worker.stop)
         self.worker.reading.connect(self.on_reading)
+        self.worker.read_failed.connect(self.on_read_failed)
         self.worker.connected.connect(self.on_connected)
         self.worker.connection_failed.connect(self.on_connection_failed)
         self.worker.disconnected.connect(self.on_disconnected)
         self.thread.finished.connect(self.worker.deleteLater)
         self.thread.start()
 
-        # Redraw timer: repaints from the newest reading only, so a slow
-        # instrument can never leave a backlog of stale frames to catch up on.
+        # Chart scroll clock. Runs whether or not a reading has arrived, so
+        # the trace advances at a constant rate and late replies show up as a
+        # short flat segment rather than a stall followed by a jump.
         self.redraw_timer = QTimer(self)
-        self.redraw_timer.timeout.connect(self.refresh_display)
+        self.redraw_timer.setTimerType(Qt.PreciseTimer)
+        self.redraw_timer.timeout.connect(self.refresh_plot)
         self.redraw_timer.start(self.REDRAW_INTERVAL_MS)
+
+        # Numeric readouts refresh more slowly than the chart: at 10-20 Hz the
+        # trailing digits are an unreadable blur.
+        self.label_timer = QTimer(self)
+        self.label_timer.timeout.connect(self.refresh_labels)
+        self.label_timer.start(self.LABEL_INTERVAL_MS)
+
+        self.status_timer = QTimer(self)
+        self.status_timer.timeout.connect(self.refresh_status)
+        self.status_timer.start(self.STATUS_INTERVAL_MS)
 
         logger.debug("GUI initialisation complete")
 
@@ -223,6 +277,12 @@ class PowerMeterGUI(QWidget):
             self.channel_labels.append(val)
             left_panel.addWidget(frame)
 
+        # Acquisition health indicator
+        self.status_label = QLabel("idle")
+        self.status_label.setFont(QFont("Arial", 9))
+        self.status_label.setStyleSheet("color: #888888;")
+        left_panel.addWidget(self.status_label)
+
         left_panel.addStretch()
         main_layout.addLayout(left_panel, 1)
 
@@ -232,8 +292,9 @@ class PowerMeterGUI(QWidget):
         self.graphWidget.setBackground("k")  # Black background
         self.graphWidget.showGrid(x=True, y=True, alpha=0.3)
         self.graphWidget.setLabel("left", "Power", units="dBm")
-        self.graphWidget.setLabel("bottom", "Sample")
+        self.graphWidget.setLabel("bottom", "Time", units="s")
         self.graphWidget.setYRange(-60, 10)  # Typical Optokon range
+        self.graphWidget.setXRange(-self.HISTORY_SECONDS, 0)
         self.graphWidget.setTitle("Real-time Power Monitor")
 
         # Create plot curves for the 4 ports
@@ -261,6 +322,11 @@ class PowerMeterGUI(QWidget):
     def on_connected(self, info: str):
         """Worker reported a successful connection."""
         self.is_connected = True
+        self.have_data = False
+        self.n_readings = 0
+        self.n_dropped = 0
+        for history in self.data_history:
+            history.fill(self.NOISE_FLOOR)
         self.btn_connect.setText("Disconnect")
         self.btn_connect.setEnabled(True)
         self.port_input.setEnabled(False)
@@ -275,52 +341,83 @@ class PowerMeterGUI(QWidget):
         self.btn_connect.setEnabled(True)
         self.port_input.setEnabled(True)
         self.port_input.setText("ERROR")
+        self.status_label.setText("connection failed")
 
     @pyqtSlot()
     def on_disconnected(self):
         """Worker closed the port."""
         self.is_connected = False
-        self.latest = None
+        self.have_data = False
         self.btn_connect.setText("Connect")
         self.btn_connect.setEnabled(True)
         self.port_input.setEnabled(True)
         self.graphWidget.setTitle("Real-time Power Monitor")
+        self.status_label.setText("idle")
 
     @pyqtSlot(list)
     def on_reading(self, readings):
         """
         Store the newest reading.
 
-        Older readings that have not been drawn yet are simply overwritten,
-        which keeps the display showing the present rather than a backlog.
+        Values not yet drawn are simply overwritten, so the display always
+        shows the present rather than working through a backlog.
         """
-        self.latest = readings
+        self.current = readings
+        self.have_data = True
+        self.n_readings += 1
 
-    def refresh_display(self):
-        """Repaint numeric displays and waveform from the newest reading."""
-        readings = self.latest
-        if readings is None:
+    @pyqtSlot()
+    def on_read_failed(self):
+        """A poll produced nothing usable; the last value is held."""
+        self.n_dropped += 1
+
+    def refresh_plot(self):
+        """
+        Advance the scrolling history by one step and redraw.
+
+        Runs on its own clock regardless of when readings arrive, so the
+        chart scrolls at a constant rate.
+        """
+        if not (self.is_connected and self.have_data):
             return
-        self.latest = None
 
         for i in range(4):
-            val = readings[i]
+            history = self.data_history[i]
+            history[:-1] = history[1:]  # Scroll left in place
+            history[-1] = self.current[i]  # Hold the last known value
+            self.curves[i].setData(self.time_axis, history)
 
-            # Update text display
-            self.channel_labels[i].setText(f"{val:.2f} dBm")
+    def refresh_labels(self):
+        """Update the numeric readouts at a human-readable rate."""
+        if not self.have_data:
+            return
+        for i in range(4):
+            text = f"{self.current[i]:.2f} dBm"
+            if self.channel_labels[i].text() != text:
+                self.channel_labels[i].setText(text)
 
-            # Update data buffer (roll values to the left)
-            self.data_history[i] = np.roll(self.data_history[i], -1)
-            self.data_history[i][-1] = val
+    def refresh_status(self):
+        """Report the achieved acquisition rate and any dropped reads."""
+        if not self.is_connected:
+            return
+        rate = self.n_readings * 1000.0 / self.STATUS_INTERVAL_MS
+        dropped = self.n_dropped
+        self.n_readings = 0
+        self.n_dropped = 0
 
-            # Update chart curve
-            self.curves[i].setData(self.data_history[i])
-
-        logger.debug(f"Updated displays: {readings}")
+        text = f"{rate:.1f} readings/s"
+        if dropped:
+            text += f"  ·  {dropped} dropped"
+            self.status_label.setStyleSheet("color: #FFB555;")
+        else:
+            self.status_label.setStyleSheet("color: #888888;")
+        self.status_label.setText(text)
 
     def closeEvent(self, event):
         """Shut the worker thread down cleanly."""
         self.redraw_timer.stop()
+        self.label_timer.stop()
+        self.status_timer.stop()
         # Run stop() on the worker thread and wait for it, so the polling
         # timer is torn down by the thread that owns it.
         QMetaObject.invokeMethod(self.worker, "stop", Qt.BlockingQueuedConnection)
